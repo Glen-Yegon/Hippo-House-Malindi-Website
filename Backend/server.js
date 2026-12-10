@@ -27,6 +27,22 @@ const AIRBNB_SYNC_MS =
   60 * 1000;
 
 const AIRBNB_MAX_SYNC_AGE_MS = 30 * 60 * 1000;
+
+// Two-way calendar sync with serenityhomessafaris.com (optional).
+// SERENITY_ICAL_URL: Serenity's iCal feed for Hippo House (with its token).
+// Its nights are merged into airbnbBlockedDates on every sync.
+const SERENITY_ICAL_URL = process.env.SERENITY_ICAL_URL;
+// If Serenity's feed cannot be fetched, the last known Serenity nights are
+// kept. Bookings pause only once they are older than this.
+const SERENITY_MAX_STALE_MS =
+  Math.max(1, Number(process.env.SERENITY_MAX_STALE_HOURS) || 24) *
+  60 * 60 * 1000;
+// HIPPO_ICAL_TOKEN: secret(s) for GET /api/calendar.ics, comma-separated,
+// at least 16 characters each. Unset = the export is switched off.
+const HIPPO_ICAL_TOKENS = (process.env.HIPPO_ICAL_TOKEN || "")
+  .split(",")
+  .map(token => token.trim())
+  .filter(token => token.length >= 16);
 const HOLD_MS = 15 * 60 * 1000;
 
 const serviceAccount = require(
@@ -194,8 +210,26 @@ function getAirbnbURL() {
   return url;
 }
 
-async function fetchAirbnbCalendar() {
-  const url = getAirbnbURL();
+function getSerenityURL() {
+  const url = new URL(SERENITY_ICAL_URL);
+
+  if (
+    url.protocol !== "https:" ||
+    ![
+      "serenityhomessafaris.com",
+      "www.serenityhomessafaris.com"
+    ].includes(url.hostname.toLowerCase())
+  ) {
+    throw new Error("Invalid Serenity calendar URL.");
+  }
+
+  return url;
+}
+
+async function fetchAirbnbCalendar(
+  url = getAirbnbURL(),
+  label = "Airbnb"
+) {
 
   const controller = new AbortController();
   const timeout = setTimeout(
@@ -214,7 +248,7 @@ async function fetchAirbnbCalendar() {
 
     if (!response.ok) {
       throw new Error(
-        `Airbnb returned HTTP ${response.status}`
+        `${label} returned HTTP ${response.status}`
       );
     }
 
@@ -224,7 +258,7 @@ async function fetchAirbnbCalendar() {
       !calendarText.includes("BEGIN:VCALENDAR") ||
       !calendarText.includes("END:VCALENDAR")
     ) {
-      throw new Error("Invalid Airbnb iCal response.");
+      throw new Error(`Invalid ${label} iCal response.`);
     }
 
     return calendarText;
@@ -349,7 +383,7 @@ async function syncAirbnbCalendar() {
 
   airbnbSyncPromise = (async () => {
     const calendarText = await fetchAirbnbCalendar();
-    const blockedDates = parseAirbnbBlockedDates(
+    const airbnbDates = parseAirbnbBlockedDates(
       calendarText
     );
 
@@ -363,6 +397,26 @@ async function syncAirbnbCalendar() {
       previousSnapshot.docs.map(snapshot => snapshot.id)
     );
 
+    const serenityDates = await syncSerenityDates(
+      previousSnapshot
+    );
+
+    // date -> the channels that sold or blocked it
+    const sources = new Map();
+
+    for (const date of airbnbDates) {
+      sources.set(date, ["airbnb"]);
+    }
+
+    for (const date of serenityDates) {
+      sources.set(
+        date,
+        [...(sources.get(date) || []), "serenity"]
+      );
+    }
+
+    const blockedDates = new Set(sources.keys());
+
     // Detect conflicts before publishing the new feed.
     const conflicts = await checkAirbnbConflicts(
       blockedDates
@@ -373,7 +427,8 @@ async function syncAirbnbCalendar() {
     for (const date of blockedDates) {
       writer.set(collectionRef.doc(date), {
         date,
-        source: "airbnb",
+        source: sources.get(date).join("+"),
+        sources: sources.get(date),
         updatedAt: FieldValue.serverTimestamp()
       });
     }
@@ -429,6 +484,71 @@ async function syncAirbnbCalendar() {
     throw error;
   } finally {
     airbnbSyncPromise = null;
+  }
+}
+
+// Nights sold on serenityhomessafaris.com. On a fetch error, keeps the
+// last known Serenity nights until they are SERENITY_MAX_STALE_MS old,
+// then fails the whole sync (bookings pause rather than double-book).
+async function syncSerenityDates(previousSnapshot) {
+  if (!SERENITY_ICAL_URL) return new Set();
+
+  const statusRef = db.doc("settings/serenitySync");
+
+  try {
+    const calendarText = await fetchAirbnbCalendar(
+      getSerenityURL(),
+      "Serenity"
+    );
+    const dates = parseAirbnbBlockedDates(calendarText);
+
+    await statusRef.set({
+      status: "success",
+      blockedNightCount: dates.size,
+      lastSuccessfulSync: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    return dates;
+  } catch (error) {
+    const status = (await statusRef.get()).data();
+    const lastSync =
+      status?.lastSuccessfulSync?.toMillis?.();
+
+    await statusRef.set({
+      status: "error",
+      lastError: error.message,
+      lastErrorAt: FieldValue.serverTimestamp()
+    }, { merge: true });
+
+    if (
+      !lastSync ||
+      Date.now() - lastSync > SERENITY_MAX_STALE_MS
+    ) {
+      throw new Error(
+        `Serenity calendar unavailable: ${error.message}`
+      );
+    }
+
+    console.error(
+      "Serenity calendar fetch failed, keeping last known nights:",
+      error.message
+    );
+
+    const kept = new Set();
+    const today = kenyaToday();
+
+    previousSnapshot.forEach(snapshot => {
+      const data = snapshot.data();
+      if (
+        Array.isArray(data.sources) &&
+        data.sources.includes("serenity") &&
+        snapshot.id >= today
+      ) {
+        kept.add(snapshot.id);
+      }
+    });
+
+    return kept;
   }
 }
 
@@ -794,7 +914,7 @@ async function createHold(reference, booking) {
       airbnbSnapshots.some(snapshot => snapshot.exists)
     ) {
       fail(
-        "These dates are unavailable through Airbnb.",
+        "These dates are already booked on another channel.",
         409
       );
     }
@@ -1294,6 +1414,126 @@ app.post("/api/payments/webhook", (req, res) => {
         error
       );
     });
+  }
+});
+
+/* =========================================
+   CALENDAR EXPORT (iCal)
+   For serenityhomessafaris.com and Airbnb to import.
+   Dates only: no guest names, contacts or amounts.
+   Confirmed reservations and manual blocks; never the
+   imported Airbnb/Serenity nights (no echo).
+========================================= */
+
+app.get("/api/calendar.ics", async (req, res) => {
+  const given = String(req.query.token || "");
+
+  if (
+    !HIPPO_ICAL_TOKENS.length ||
+    !HIPPO_ICAL_TOKENS.some(token => {
+      const a = Buffer.from(token);
+      const b = Buffer.from(given);
+      return a.length === b.length &&
+        crypto.timingSafeEqual(a, b);
+    })
+  ) {
+    return res.status(404).send("Not found");
+  }
+
+  try {
+    const [reservations, blocked] = await Promise.all([
+      db.collection("reservations").get(),
+      db.collection("blockedDates").get()
+    ]);
+
+    const nextDay = date =>
+      new Date(parseDate(date).getTime() + 86400000)
+        .toISOString().slice(0, 10);
+
+    const events = []; // [uid, start, end)
+
+    reservations.forEach(snapshot => {
+      const data = snapshot.data();
+
+      if (
+        String(data.status).toLowerCase() !== "confirmed"
+      ) {
+        return;
+      }
+
+      const start = data.checkin || data.checkIn;
+      const end = data.checkout || data.checkOut;
+
+      if (parseDate(start) && parseDate(end) && start < end) {
+        events.push([`res-${snapshot.id}`, start, end]);
+      }
+    });
+
+    blocked.forEach(snapshot => {
+      const data = snapshot.data();
+      const days = new Set();
+
+      if (parseDate(snapshot.id)) days.add(snapshot.id);
+      if (parseDate(data.date)) days.add(data.date);
+
+      if (Array.isArray(data.dates)) {
+        data.dates
+          .filter(date => parseDate(date))
+          .forEach(date => days.add(date));
+      }
+
+      const start =
+        data.startDate || data.checkin || data.checkIn;
+      const end =
+        data.endDate || data.checkout || data.checkOut;
+
+      if (parseDate(start) && parseDate(end) && start < end) {
+        getDates(start, end).forEach(date => days.add(date));
+      }
+
+      for (const day of days) {
+        events.push([
+          `blk-${snapshot.id}-${day}`,
+          day,
+          nextDay(day)
+        ]);
+      }
+    });
+
+    const compact = date => date.replace(/-/g, "");
+    const stamp = new Date().toISOString()
+      .replace(/[-:]/g, "")
+      .replace(/\.\d+Z$/, "Z");
+
+    const lines = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Hippo House Malindi//hippohomes.co.ke//EN",
+      "CALSCALE:GREGORIAN"
+    ];
+
+    for (const [uid, start, end] of events) {
+      lines.push(
+        "BEGIN:VEVENT",
+        `UID:${uid.replace(/[^A-Za-z0-9-]/g, "")}@hippohomes.co.ke`,
+        `DTSTAMP:${stamp}`,
+        `DTSTART;VALUE=DATE:${compact(start)}`,
+        `DTEND;VALUE=DATE:${compact(end)}`,
+        "SUMMARY:Reserved (hippohomes.co.ke)",
+        "END:VEVENT"
+      );
+    }
+
+    lines.push("END:VCALENDAR", "");
+
+    res.set({
+      "Content-Type": "text/calendar; charset=utf-8",
+      "Cache-Control": "no-store"
+    });
+    res.send(lines.join("\r\n"));
+  } catch (error) {
+    console.error("Calendar export failed:", error.message);
+    res.status(500).send("Calendar unavailable");
   }
 });
 
